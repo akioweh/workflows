@@ -1,0 +1,83 @@
+name: Sync upstream
+
+on:
+  workflow_call:
+
+concurrency: sync-upstream
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    # Guard against manual runs on non-default branches.
+    if: github.event.repository.fork && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - name: Merge upstream or open a conflict PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          try_push() {
+            if ! git push "$@"; then
+              echo '::error::Upstream push failed. If GitHub rejected changes to workflow files, sync them manually.'
+              exit 1
+            fi
+          }
+
+          # The parent's default branch can differ from the fork's.
+          parent=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.parent // {}')
+          upstream=$(jq -r '.full_name // empty' <<< "$parent")
+          upstream_branch=$(jq -r '.default_branch // empty' <<< "$parent")
+          if [[ -z $upstream || -z $upstream_branch ]]; then
+            echo 'Could not determine the parent repository and its default branch.' >&2
+            exit 1
+          fi
+
+          git fetch --no-tags "$GITHUB_SERVER_URL/$upstream.git" "refs/heads/$upstream_branch"
+          upstream_commit=$(git rev-parse FETCH_HEAD)
+
+          if git merge-base --is-ancestor "$upstream_commit" HEAD; then
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git merge --no-ff -m "Merge upstream $upstream_branch" "$upstream_commit"; then
+            try_push origin "HEAD:refs/heads/$BASE_BRANCH"
+            exit 0
+          fi
+
+          # Fail fast on non-conflict merge failures.
+          if [[ -z $(git ls-files --unmerged) ]]; then
+            exit 1
+          fi
+
+          git merge --abort
+
+          sync_branch=sync/upstream-main
+          if git show-ref --verify --quiet "refs/remotes/origin/$sync_branch"; then
+            pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f base="$BASE_BRANCH" \
+              -f head="$GITHUB_REPOSITORY_OWNER:$sync_branch" \
+              --jq '.[0].number // empty')
+            if [[ -n $pr ]]; then
+              echo "Sync PR #$pr is open; leaving $sync_branch untouched."
+              exit 0
+            fi
+            echo "::error::Sync branch $sync_branch exists without an open sync PR. Delete the branch if it is no longer needed."
+            exit 1
+          fi
+
+          ref=refs/heads/$sync_branch
+          # The empty lease prevents overwriting a branch created since checkout.
+          try_push "--force-with-lease=$ref:" origin "$upstream_commit:$ref"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$sync_branch" \
+            --title "chore: sync upstream $upstream_branch" \
+            --body "Merging $upstream:$upstream_branch produced conflicts. Resolve them and merge this PR with a merge commit. Delete the $sync_branch branch after merging or closing this PR so the next sync can open a new PR if needed."
