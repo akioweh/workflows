@@ -1,0 +1,2 @@
+# Shared GitHub Actions workflows
+
